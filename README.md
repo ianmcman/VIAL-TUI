@@ -23,6 +23,16 @@ No VIA app, browser, or JSON file required.
 
 ---
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ianmcman/VIAL-TUI/master/install.sh | bash
+```
+
+This will install dependencies, build from source, and place the binary in `~/.local/bin`. You'll be prompted to set up a udev rule so the keyboard is accessible without sudo.
+
+---
+
 ## Requirements
 
 - Linux with `hidraw` support (the keyboard exposes a raw HID interface)
