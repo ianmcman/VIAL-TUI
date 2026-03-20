@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""kb-macro — VIA macro & keymap TUI for DOIO KB16-01"""
+
+import re
+import time as _time
+import hid
+from textual.app import App, ComposeResult
+from textual.widgets import (
+    Header, Footer, TabbedContent, TabPane,
+    ListView, ListItem, Label, TextArea, Static,
+    DataTable, Input, Button,
+)
+from textual.containers import Horizontal, Vertical, ScrollableContainer
+from textual.binding import Binding
+from textual.screen import ModalScreen
+from textual import on, work
+from rich.text import Text
+
+# ── Hardware ──────────────────────────────────────────────────────────────────
+VID, PID         = 0xd010, 0x1601
+VIA_USAGE_PAGE   = 0xFF60
+VIA_USAGE        = 0x61
+KB_ROWS, KB_COLS = 4, 5     # DOIO KB16-01 matrix
+
+# ── VIA commands ──────────────────────────────────────────────────────────────
+CMD_KC_GET       = 0x04
+CMD_KC_SET       = 0x05
+CMD_MACRO_COUNT  = 0x0C
+CMD_MACRO_SIZE   = 0x0D
+CMD_MACRO_GET    = 0x0E
+CMD_MACRO_SET    = 0x0F
+CMD_LAYER_COUNT  = 0x11
+CMD_KMAP_GET     = 0x12
+CMD_KMAP_SET     = 0x13
+CMD_ENC_GET      = 0x14
+CMD_ENC_SET      = 0x15
+
+# VIAL security (required before CMD_MACRO_SET on VIAL firmware)
+VIAL_PREFIX            = 0xFF
+VIAL_UNLOCK_START      = 0x06
+VIAL_UNLOCK_POLL       = 0x07
+VIAL_LOCK              = 0x08
+# Unlock key combination for DOIO KB16-01 (row 0, cols 0 & 3, 0-indexed)
+VIAL_UNLOCK_KEYS = "top-left key and the 4th key in the top row"
+
+SS_PREFIX                        = 0x01
+SS_TAP, SS_DOWN, SS_UP, SS_DELAY = 0x01, 0x02, 0x03, 0x04
+
+# ── 8-bit keycodes (macros) ───────────────────────────────────────────────────
+KC8 = {
+    0x04:'KC_A',  0x05:'KC_B',  0x06:'KC_C',  0x07:'KC_D',
+    0x08:'KC_E',  0x09:'KC_F',  0x0A:'KC_G',  0x0B:'KC_H',
+    0x0C:'KC_I',  0x0D:'KC_J',  0x0E:'KC_K',  0x0F:'KC_L',
+    0x10:'KC_M',  0x11:'KC_N',  0x12:'KC_O',  0x13:'KC_P',
+    0x14:'KC_Q',  0x15:'KC_R',  0x16:'KC_S',  0x17:'KC_T',
+    0x18:'KC_U',  0x19:'KC_V',  0x1A:'KC_W',  0x1B:'KC_X',
+    0x1C:'KC_Y',  0x1D:'KC_Z',
+    0x1E:'KC_1',  0x1F:'KC_2',  0x20:'KC_3',  0x21:'KC_4',
+    0x22:'KC_5',  0x23:'KC_6',  0x24:'KC_7',  0x25:'KC_8',
+    0x26:'KC_9',  0x27:'KC_0',
+    0x28:'KC_ENTER', 0x29:'KC_ESC',  0x2A:'KC_BSPC', 0x2B:'KC_TAB',
+    0x2C:'KC_SPC',   0x2D:'KC_MINS', 0x2E:'KC_EQL',  0x2F:'KC_LBRC',
+    0x30:'KC_RBRC',  0x31:'KC_BSLS', 0x33:'KC_SCLN', 0x34:'KC_QUOT',
+    0x35:'KC_GRV',   0x36:'KC_COMM', 0x37:'KC_DOT',  0x38:'KC_SLSH',
+    0x39:'KC_CAPS',
+    0x3A:'KC_F1',  0x3B:'KC_F2',  0x3C:'KC_F3',  0x3D:'KC_F4',
+    0x3E:'KC_F5',  0x3F:'KC_F6',  0x40:'KC_F7',  0x41:'KC_F8',
+    0x42:'KC_F9',  0x43:'KC_F10', 0x44:'KC_F11', 0x45:'KC_F12',
+    0x49:'KC_INS',  0x4A:'KC_HOME', 0x4B:'KC_PGUP',
+    0x4C:'KC_DEL',  0x4D:'KC_END',  0x4E:'KC_PGDN',
+    0x4F:'KC_RGHT', 0x50:'KC_LEFT', 0x51:'KC_DOWN', 0x52:'KC_UP',
+    0xE0:'KC_LCTL', 0xE1:'KC_LSFT', 0xE2:'KC_LALT', 0xE3:'KC_LGUI',
+    0xE4:'KC_RCTL', 0xE5:'KC_RSFT', 0xE6:'KC_RALT', 0xE7:'KC_RGUI',
+}
+KC8_INV = {v: k for k, v in KC8.items()}
+
+# ── 16-bit keycodes (keymap) ──────────────────────────────────────────────────
+KC16_BASIC = {
+    0x0000: 'KC_NO',
+    0x0001: 'KC_TRNS',
+    **{k: v for k, v in KC8.items()},
+    0x0046:'KC_PSCR', 0x0047:'KC_SCRL', 0x0048:'KC_PAUS',
+    0x0065:'KC_APP',
+    0x007F:'KC_MUTE', 0x0080:'KC_VOLU', 0x0081:'KC_VOLD',
+    0x00B2:'KC_MPLY', 0x00B5:'KC_MNXT', 0x00B6:'KC_MPRV', 0x00B7:'KC_MSTP',
+}
+KC16_INV = {v: k for k, v in KC16_BASIC.items()}
+
+def kc16_name(kc: int) -> str:
+    if kc in KC16_BASIC:          return KC16_BASIC[kc]
+    if 0x5100 <= kc <= 0x51FF:    return f'MO({kc & 0xFF})'
+    if 0x5200 <= kc <= 0x52FF:    return f'TG({kc & 0xFF})'
+    if 0x5300 <= kc <= 0x53FF:    return f'DF({kc & 0xFF})'
+    if 0x5700 <= kc <= 0x57FF:    return f'TO({kc & 0xFF})'
+    if 0x5C00 <= kc <= 0x5CFF:    return f'OSL({kc & 0xFF})'
+    if 0x7700 <= kc <= 0x77FF:    return f'M{kc & 0xFF}'
+    if 0x0100 <= kc <= 0x0FFF:
+        m = (kc >> 8) & 0x0F
+        mods = [n for bit, n in [(1,'LCTL'),(2,'LSFT'),(4,'LALT'),(8,'LGUI')] if m & bit]
+        base = KC16_BASIC.get(kc & 0xFF, f'0x{kc & 0xFF:02X}')
+        return '+'.join(mods) + f'({base})'
+    return f'0x{kc:04X}'
+
+def parse_kc16(name: str) -> int:
+    s = name.strip()
+    u = s.upper()
+    if u in KC16_INV:                           return KC16_INV[u]
+    if u in ('TRNS', 'TRANSPARENT'):            return 0x0001
+    if u in ('NO', 'NONE'):                     return 0x0000
+    m = re.fullmatch(r'(MO|TG|TO|DF|OSL)\((\d+)\)', u)
+    if m:
+        return {'MO':0x5100,'TG':0x5200,'DF':0x5300,'TO':0x5700,'OSL':0x5C00}[m[1]] | int(m[2])
+    m = re.fullmatch(r'M(\d+)', u)
+    if m:                                       return 0x7700 | int(m[1])
+    m = re.fullmatch(r'((?:(?:L|R)(?:CTL|SFT|ALT|GUI)\+?)+)\((.+)\)', u)
+    if m:
+        bits = sum(b for b, n in [(1,'LCTL'),(2,'LSFT'),(4,'LALT'),(8,'LGUI')] if n in m[1])
+        base = parse_kc16(m[2])
+        return (bits << 8) | (base & 0xFF)
+    if re.fullmatch(r'0[Xx][0-9A-Fa-f]+', s): return int(s, 16)
+    raise ValueError(f'Unknown keycode: {name!r}')
+
+def kc16_cell(kc: int) -> Text:
+    name = kc16_name(kc)
+    if kc == 0x0001:                 return Text('·', style='dim')
+    if kc == 0x0000:                 return Text('—', style='dim')
+    if 0x5100 <= kc <= 0x57FF:       return Text(name, style='bold bright_blue')
+    if 0x7700 <= kc <= 0x77FF:       return Text(name, style='bold bright_green')
+    if 0x0100 <= kc <= 0x0FFF:       return Text(name, style='yellow')
+    return Text(name, style='white')
+
+# ── HID helpers ───────────────────────────────────────────────────────────────
+def via_open():
+    for d in hid.enumerate(VID, PID):
+        if d['usage_page'] == VIA_USAGE_PAGE and d['usage'] == VIA_USAGE:
+            dev = hid.device()
+            dev.open_path(d['path'])
+            dev.set_nonblocking(False)
+            return dev
+    raise RuntimeError("DOIO KB16-01 not found — is it plugged in?")
+
+def via_cmd(dev, data, n=32):
+    buf = [0x00] + list(data) + [0x00] * (n - len(data))
+    dev.write(buf[:n + 1])
+    return list(dev.read(n, timeout_ms=1000))
+
+# ── Macro HID ─────────────────────────────────────────────────────────────────
+def macro_read(dev):
+    count    = via_cmd(dev, [CMD_MACRO_COUNT])[1]
+    r        = via_cmd(dev, [CMD_MACRO_SIZE])
+    buf_size = (r[1] << 8) | r[2]
+    buf = []
+    for off in range(0, buf_size, 28):
+        size = min(28, buf_size - off)
+        r = via_cmd(dev, [CMD_MACRO_GET, off >> 8, off & 0xFF, size])
+        buf.extend(r[4:4 + size])
+    return count, buf_size, buf
+
+def macro_write(dev, buf, buf_size):
+    data = list(buf) + [0] * (buf_size - len(buf))
+    for off in range(0, buf_size, 28):
+        size = min(28, buf_size - off)
+        via_cmd(dev, [CMD_MACRO_SET, off >> 8, off & 0xFF, size] + data[off:off + size])
+
+# ── Keymap HID ────────────────────────────────────────────────────────────────
+def keymap_read(dev, layers):
+    total = layers * KB_ROWS * KB_COLS * 2
+    buf = []
+    for off in range(0, total, 28):
+        size = min(28, total - off)
+        r = via_cmd(dev, [CMD_KMAP_GET, off >> 8, off & 0xFF, size])
+        buf.extend(r[4:4 + size])
+    kmap = {}
+    for la in range(layers):
+        for ro in range(KB_ROWS):
+            for co in range(KB_COLS):
+                idx = (la * KB_ROWS * KB_COLS + ro * KB_COLS + co) * 2
+                kmap[(la, ro, co)] = (buf[idx] << 8) | buf[idx + 1]
+    return kmap
+
+def keymap_set_key(dev, layer, row, col, kc):
+    via_cmd(dev, [CMD_KC_SET, layer, row, col, (kc >> 8) & 0xFF, kc & 0xFF])
+
+def encoder_read(dev, layers):
+    enc = {}
+    for la in range(layers):
+        for cw in (0, 1):
+            r = via_cmd(dev, [CMD_ENC_GET, la, 0, cw])
+            enc[(la, cw)] = (r[4] << 8) | r[5]
+    return enc
+
+def encoder_set(dev, layer, cw, kc):
+    via_cmd(dev, [CMD_ENC_SET, layer, 0, cw, (kc >> 8) & 0xFF, kc & 0xFF])
+
+# ── Macro encode/decode ───────────────────────────────────────────────────────
+def buf_split(buf, count):
+    out, cur = [], []
+    for b in buf:
+        if b == 0:
+            out.append(cur); cur = []
+            if len(out) == count: break
+        else:
+            cur.append(b)
+    while len(out) < count: out.append([])
+    return out
+
+def decode_macro(data):
+    actions, j = [], 0
+    while j < len(data):
+        b = data[j]
+        if b == SS_PREFIX and j + 1 < len(data):
+            act = data[j + 1]
+            if act in (SS_TAP, SS_DOWN, SS_UP) and j + 2 < len(data):
+                kc = data[j + 2]
+                actions.append({'type': {SS_TAP:'tap',SS_DOWN:'down',SS_UP:'up'}[act],
+                                 'key': KC8.get(kc, f'0x{kc:02X}')})
+                j += 3
+            elif act == SS_DELAY and j + 3 < len(data):
+                b1, b2 = data[j + 2], data[j + 3]
+                actions.append({'type': 'delay', 'ms': (b1 - 1) + (b2 - 1) * 255})
+                j += 4
+            else:
+                actions.append({'type': 'raw', 'byte': f'0x{b:02X}'}); j += 1
+        elif 0x20 <= b < 0x7F and b != SS_PREFIX:
+            txt = ''
+            while j < len(data) and 0x20 <= data[j] < 0x7F and data[j] != SS_PREFIX:
+                txt += chr(data[j]); j += 1
+            actions.append({'type': 'text', 'text': txt})
+        else:
+            actions.append({'type': 'raw', 'byte': f'0x{b:02X}'}); j += 1
+    return actions
+
+def encode_macro(actions):
+    buf = []
+    for a in actions:
+        t = a['type']
+        if t == 'text':
+            buf.extend(ord(c) for c in a['text'])
+        elif t in ('tap', 'down', 'up'):
+            code = {'tap': SS_TAP, 'down': SS_DOWN, 'up': SS_UP}[t]
+            k = a['key']
+            kc = KC8_INV.get(k)
+            if kc is None:
+                try: kc = int(k, 0)
+                except ValueError: raise ValueError(f'Unknown key: {k!r}')
+            buf += [SS_PREFIX, code, kc]
+        elif t == 'delay':
+            ms = max(1, int(a['ms']))
+            buf += [SS_PREFIX, SS_DELAY, ms % 255 + 1, ms // 255 + 1]
+        elif t == 'raw':
+            buf.append(int(a['byte'], 0))
+    return buf
+
+def macros_to_buf(macros):
+    out = []
+    for m in macros:
+        out.extend(encode_macro(m))
+        out.append(0)
+    return out
+
+def to_text(actions):
+    lines = []
+    for a in actions:
+        t = a['type']
+        if t == 'text':              lines.append(f'text:  {a["text"]}')
+        elif t in ('tap','down','up'): lines.append(f'{t}:   {a["key"]}')
+        elif t == 'delay':           lines.append(f'delay: {a["ms"]}')
+        elif t == 'raw':             lines.append(f'raw:   {a["byte"]}')
+    return '\n'.join(lines)
+
+def from_text(text):
+    actions = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'): continue
+        t, _, v = line.partition(':')
+        t, v = t.strip(), v.strip()
+        if t == 'text':              actions.append({'type': 'text',  'text': v})
+        elif t in ('tap','down','up'): actions.append({'type': t,    'key': v})
+        elif t == 'delay':           actions.append({'type': 'delay', 'ms': int(v)})
+        elif t == 'raw':             actions.append({'type': 'raw',   'byte': v})
+        else: raise ValueError(f'Unknown action: {t!r}')
+    return actions
+
+def macro_summary(actions):
+    parts, held = [], []
+    for a in actions:
+        if   a['type'] == 'down':  held.append(a['key'].replace('KC_', ''))
+        elif a['type'] == 'up':
+            k = a['key'].replace('KC_', '')
+            if k in held: held.remove(k)
+        elif a['type'] == 'tap':
+            k = a['key'].replace('KC_', '')
+            parts.append('+'.join(held + [k]) if held else k)
+        elif a['type'] == 'text':  parts.append(repr(a['text']))
+        elif a['type'] == 'delay': parts.append(f'[{a["ms"]}ms]')
+    return ' → '.join(parts) if parts else '(empty)'
+
+def render_macro_detail(actions):
+    if not actions:
+        return Text('(empty — press e to edit)', style='dim italic')
+    t = Text()
+    icons = {'tap':('✓','bold bright_green'), 'down':('↓','bold red'),
+             'up':('↑','bold bright_blue'),   'text':('"','bold bright_cyan'),
+             'delay':('⏱','bold yellow'),     'raw':('?','dim')}
+    for a in actions:
+        kind = a['type']
+        icon, st = icons.get(kind, ('?', 'dim'))
+        t.append(f'  {icon}  ', style=st)
+        t.append(f'{kind:<6}  ', style=st)
+        if kind in ('tap', 'down', 'up'): t.append(a['key'] + '\n',    style='white')
+        elif kind == 'text':              t.append(f'{a["text"]!r}\n',  style='bright_cyan')
+        elif kind == 'delay':             t.append(f'{a["ms"]} ms\n',   style='yellow')
+        else:                             t.append(f'{a["byte"]}\n',    style='dim')
+    return t
+
+# ── Key reference (macro editor) ──────────────────────────────────────────────
+MACRO_KEY_REF = """\
+[bold underline]Key Reference[/bold underline]
+
+[bold]Modifiers[/bold]
+  KC_LCTL  KC_LSFT
+  KC_LALT  KC_LGUI
+  KC_RCTL  KC_RSFT
+  KC_RALT  KC_RGUI
+
+[bold]Letters[/bold]  KC_A … KC_Z
+[bold]Numbers[/bold]  KC_1 … KC_0
+
+[bold]Common[/bold]
+  KC_ENTER  KC_ESC
+  KC_BSPC   KC_DEL
+  KC_TAB    KC_SPC
+  KC_UP     KC_DOWN
+  KC_LEFT   KC_RGHT
+  KC_HOME   KC_END
+  KC_PGUP   KC_PGDN
+
+[bold]Function[/bold]  KC_F1 … KC_F12
+
+[dim]──────────────────[/dim]
+[bold]Format[/bold]
+
+Ctrl+Z:
+  down: KC_LCTL
+  tap:  KC_Z
+  up:   KC_LCTL
+
+Type text:
+  text: hello world
+
+Delay 200 ms:
+  delay: 200"""
+
+# ── Keymap key reference ──────────────────────────────────────────────────────
+KMAP_HELP = """\
+[bold underline]Keycode Format[/bold underline]
+
+[bold]Regular keys[/bold]
+  KC_A … KC_Z
+  KC_1 … KC_0
+  KC_ENTER  KC_ESC
+  KC_BSPC   KC_DEL
+  KC_F1 … KC_F12
+
+[bold]Modifiers[/bold]
+  KC_LCTL  KC_LSFT
+  KC_LALT  KC_LGUI
+
+[bold]Layers[/bold]
+  MO(n)   momentary
+  TG(n)   toggle
+  TO(n)   switch to
+  DF(n)   set default
+  OSL(n)  one-shot
+
+[bold]Macros[/bold]
+  M0, M1, M2 …
+
+[bold]Special[/bold]
+  KC_TRNS  transparent
+  KC_NO    empty
+
+[bold]Modifier+key[/bold]
+  LCTL+LSFT(KC_T)
+
+[bold]Media[/bold]
+  KC_MPLY  KC_MSTP
+  KC_MNXT  KC_MPRV
+  KC_MUTE  KC_VOLU
+  KC_VOLD
+
+[bold]Raw hex[/bold]
+  0x00B2"""
+
+# ── CSS ───────────────────────────────────────────────────────────────────────
+CSS = """
+/* ── Macro tab ── */
+#macro-tab-inner {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#macro-sidebar {
+    width: 42;
+    border-right: solid $primary-darken-2;
+    background: $surface-darken-1;
+    layout: vertical;
+}
+
+#macro-sidebar-title {
+    height: 1;
+    background: $primary-darken-3;
+    color: $text;
+    text-style: bold;
+    padding: 0 2;
+}
+
+#macro-sidebar-footer {
+    height: 1;
+    background: $surface-darken-2;
+    color: $text-muted;
+    padding: 0 2;
+}
+
+#macro-main {
+    layout: vertical;
+}
+
+#macro-header {
+    height: 1;
+    background: $surface-darken-2;
+    padding: 0 2;
+    color: $text-muted;
+}
+
+#macro-detail-scroll {
+    height: 1fr;
+    padding: 1 2;
+}
+
+#macro-editor-wrap {
+    layout: horizontal;
+    height: 1fr;
+    display: none;
+}
+
+#macro-editor-wrap TextArea {
+    width: 2fr;
+    margin: 1 1 1 2;
+    border: solid $primary;
+}
+
+#macro-key-ref {
+    width: 1fr;
+    border: solid $surface-lighten-1;
+    padding: 0 1;
+    margin: 1 2 1 0;
+    overflow-y: auto;
+    color: $text-muted;
+}
+
+/* ── Keymap tab ── */
+#kmap-tab-inner {
+    layout: horizontal;
+    height: 1fr;
+}
+
+#kmap-sidebar {
+    width: 42;
+    border-right: solid $primary-darken-2;
+    background: $surface-darken-1;
+    layout: vertical;
+}
+
+#kmap-layer-header {
+    height: 1;
+    background: $primary-darken-3;
+    color: $text;
+    text-style: bold;
+    padding: 0 2;
+}
+
+#kmap-layer-list {
+    background: transparent;
+    height: 1fr;
+}
+
+#kmap-enc-header {
+    height: 1;
+    background: $surface-darken-3;
+    color: $text-muted;
+    padding: 0 2;
+}
+
+#kmap-enc-list {
+    height: auto;
+    max-height: 8;
+    background: transparent;
+}
+
+#kmap-main {
+    layout: vertical;
+}
+
+#kmap-header {
+    height: 1;
+    background: $surface-darken-2;
+    padding: 0 2;
+    color: $text-muted;
+}
+
+#kmap-grid {
+    height: 1fr;
+    margin: 1 2;
+}
+
+#kmap-help-panel {
+    width: 26;
+    border-left: solid $surface-lighten-1;
+    padding: 0 1;
+    overflow-y: auto;
+    color: $text-muted;
+}
+
+/* ── Key edit modal ── */
+KeyEditScreen {
+    align: center middle;
+}
+
+#key-edit-dialog {
+    background: $surface;
+    border: solid $primary;
+    padding: 1 2;
+    width: 56;
+    height: auto;
+}
+
+#key-edit-dialog Label {
+    margin: 0 0 1 0;
+}
+
+#key-edit-dialog Input {
+    margin: 0 0 1 0;
+}
+
+#key-edit-dialog #edit-hint {
+    color: $text-muted;
+    margin: 0 0 1 0;
+}
+
+#key-edit-buttons {
+    layout: horizontal;
+    height: auto;
+    align: right middle;
+}
+
+#key-edit-buttons Button {
+    margin: 0 0 0 1;
+}
+"""
+
+# ── Key edit modal ────────────────────────────────────────────────────────────
+class KeyEditScreen(ModalScreen):
+    BINDINGS = [Binding("escape", "dismiss_none", "Cancel")]
+
+    def __init__(self, title: str, current_name: str):
+        super().__init__()
+        self._title   = title
+        self._current = current_name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="key-edit-dialog"):
+            yield Label(f"[bold]{self._title}[/bold]", markup=True)
+            yield Label(f"Current:  [bold]{self._current}[/bold]", markup=True)
+            yield Input(value=self._current, id="kc-input",
+                        placeholder="KC_A  MO(1)  TG(2)  M0  LCTL(KC_C)  0x5201")
+            yield Label(
+                "[dim]KC_A…Z  KC_F1…F12  KC_ENTER  KC_TRNS  MO/TG/TO/DF(n)  M0…M63[/dim]",
+                markup=True, id="edit-hint",
+            )
+            with Horizontal(id="key-edit-buttons"):
+                yield Button("Save", variant="primary", id="btn-save")
+                yield Button("Cancel", id="btn-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#kc-input", Input).focus()
+
+    @on(Input.Submitted)
+    def _submit(self) -> None:
+        self._do_save()
+
+    @on(Button.Pressed, "#btn-save")
+    def _save(self) -> None:
+        self._do_save()
+
+    @on(Button.Pressed, "#btn-cancel")
+    def _cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_dismiss_none(self) -> None:
+        self.dismiss(None)
+
+    def _do_save(self) -> None:
+        self.dismiss(self.query_one("#kc-input", Input).value.strip())
+
+
+# ── Main app ──────────────────────────────────────────────────────────────────
+class MacroApp(App):
+    CSS = CSS
+    TITLE = "kb-macro"
+    SUB_TITLE = "DOIO KB16-01"
+
+    BINDINGS = [
+        Binding("e",      "edit_macro",   "Edit"),
+        Binding("d",      "clear_macro",  "Clear"),
+        Binding("w",      "write_macros", "Write macros"),
+        Binding("ctrl+s", "save_edit",    "Save",        show=False),
+        Binding("escape", "cancel_edit",  "Cancel",      show=False),
+        Binding("[",      "prev_layer",   "Prev layer",  show=False),
+        Binding("]",      "next_layer",   "Next layer",  show=False),
+        Binding("r",      "reload",       "Reload"),
+        Binding("q",      "quit",         "Quit"),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.macros: list  = []
+        self.macro_buf_size = 0
+        self.macro_sel  = 0
+        self.macro_edit = False
+        self.macro_dirty = False
+
+        self.kmap: dict  = {}
+        self.enc: dict   = {}
+        self.layers      = 0
+        self.kmap_layer  = 0
+        self.kmap_loaded = False
+
+    # ── Compose ───────────────────────────────────────────────────────────────
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with TabbedContent(id="tabs"):
+            with TabPane("Macros", id="tab-macros"):
+                yield from self._compose_macro_tab()
+            with TabPane("Keymap", id="tab-keymap"):
+                yield from self._compose_kmap_tab()
+        yield Footer()
+
+    def _compose_macro_tab(self):
+        with Horizontal(id="macro-tab-inner"):
+            with Vertical(id="macro-sidebar"):
+                yield Label("  Macros", id="macro-sidebar-title")
+                yield ListView(id="macro-list")
+                yield Label("", id="macro-sidebar-footer")
+            with Vertical(id="macro-main"):
+                yield Label("", id="macro-header")
+                with ScrollableContainer(id="macro-detail-scroll"):
+                    yield Static("Loading…", id="macro-detail")
+                with Horizontal(id="macro-editor-wrap"):
+                    yield TextArea(id="macro-editor")
+                    with ScrollableContainer(id="macro-key-ref"):
+                        yield Static(MACRO_KEY_REF, markup=True)
+
+    def _compose_kmap_tab(self):
+        with Horizontal(id="kmap-tab-inner"):
+            with Vertical(id="kmap-sidebar"):
+                yield Label("  Layers", id="kmap-layer-header")
+                yield ListView(id="kmap-layer-list")
+                yield Label("  Encoder", id="kmap-enc-header")
+                yield ListView(id="kmap-enc-list")
+            with Vertical(id="kmap-main"):
+                yield Label("", id="kmap-header")
+                with Horizontal():
+                    yield DataTable(id="kmap-grid", cursor_type="cell")
+                    with ScrollableContainer(id="kmap-help-panel"):
+                        yield Static(KMAP_HELP, markup=True)
+
+    # ── Load ──────────────────────────────────────────────────────────────────
+    def on_mount(self) -> None:
+        self._load_macros()
+
+    def _load_macros(self) -> None:
+        try:
+            dev = via_open()
+            self.layers = via_cmd(dev, [CMD_LAYER_COUNT])[1]
+            count, self.macro_buf_size, buf = macro_read(dev)
+            dev.close()
+            self.macros = [decode_macro(m) for m in buf_split(buf, count)]
+            self.macro_dirty = False
+            self._rebuild_macro_list()
+            self.notify(f"Loaded {count} macros  ({self.layers} layers)")
+        except Exception as e:
+            self.notify(str(e), severity="error")
+
+    def _load_keymap(self) -> None:
+        if self.kmap_loaded:
+            return
+        try:
+            dev = via_open()
+            if not self.layers:
+                self.layers = via_cmd(dev, [CMD_LAYER_COUNT])[1]
+            self.kmap = keymap_read(dev, self.layers)
+            self.enc  = encoder_read(dev, self.layers)
+            dev.close()
+            self.kmap_loaded = True
+            self._rebuild_kmap_grid()
+            self._rebuild_layer_list()
+            self._rebuild_enc_list()
+            self.notify("Keymap loaded")
+        except Exception as e:
+            self.notify(str(e), severity="error")
+
+    # ── Tab switch ────────────────────────────────────────────────────────────
+    @on(TabbedContent.TabActivated)
+    def _tab_activated(self, ev: TabbedContent.TabActivated) -> None:
+        if ev.pane and ev.pane.id == "tab-keymap":
+            self._load_keymap()
+        self._update_footer()
+
+    def _update_footer(self) -> None:
+        pass  # Footer bindings are always visible; context-switching is shown via header
+
+    # ── Macro tab helpers ─────────────────────────────────────────────────────
+    def _rebuild_macro_list(self) -> None:
+        lv = self.query_one("#macro-list", ListView)
+        lv.clear()
+        for i, actions in enumerate(self.macros):
+            lv.append(ListItem(Label(f"M{i:02d}  {macro_summary(actions)}")))
+        self._update_macro_sidebar_footer()
+        self._update_macro_detail()
+
+    def _update_macro_sidebar_footer(self) -> None:
+        used = len(macros_to_buf(self.macros))
+        self.query_one("#macro-sidebar-footer", Label).update(
+            f"  {used} / {self.macro_buf_size} bytes used"
+        )
+
+    def _update_macro_detail(self) -> None:
+        hdr = self.query_one("#macro-header", Label)
+        dirty = "  [bold yellow]● unsaved[/bold yellow]" if self.macro_dirty else ""
+        hdr.update(f"  Macro {self.macro_sel:02d}{dirty}")
+        if 0 <= self.macro_sel < len(self.macros):
+            self.query_one("#macro-detail", Static).update(
+                render_macro_detail(self.macros[self.macro_sel])
+            )
+
+    def _update_macro_list_item(self, i: int) -> None:
+        try:
+            lv = self.query_one("#macro-list", ListView)
+            list(lv.query(ListItem))[i].query_one(Label).update(
+                f"M{i:02d}  {macro_summary(self.macros[i])}"
+            )
+        except Exception:
+            pass
+
+    @on(ListView.Highlighted, "#macro-list")
+    def _macro_highlighted(self, ev: ListView.Highlighted) -> None:
+        if ev.item and not self.macro_edit:
+            lv = self.query_one("#macro-list", ListView)
+            idx = lv.index
+            if idx is not None:
+                self.macro_sel = idx
+                self._update_macro_detail()
+
+    def action_edit_macro(self) -> None:
+        if self._active_tab() == "tab-keymap":
+            self._edit_grid_key(); return
+        if self._active_tab() != "tab-macros": return
+        if self.macro_edit: return
+        self.macro_edit = True
+        actions = self.macros[self.macro_sel] if 0 <= self.macro_sel < len(self.macros) else []
+        editor = self.query_one("#macro-editor", TextArea)
+        editor.load_text(to_text(actions))
+        self.query_one("#macro-header", Label).update(
+            f"  Editing M{self.macro_sel:02d}   [dim]Ctrl+S  save · Esc  cancel[/dim]"
+        )
+        self.query_one("#macro-detail-scroll").display = False
+        self.query_one("#macro-editor-wrap").display   = True
+        editor.focus()
+
+    def action_save_edit(self) -> None:
+        if not self.macro_edit: return
+        editor = self.query_one("#macro-editor", TextArea)
+        try:
+            new = from_text(editor.text)
+            self.macros[self.macro_sel] = new
+            self.macro_dirty = True
+        except ValueError as e:
+            self.notify(f"Parse error: {e}", severity="error"); return
+        self._exit_macro_editor()
+        self._update_macro_detail()
+        self._update_macro_list_item(self.macro_sel)
+        self._update_macro_sidebar_footer()
+        self.notify(f"M{self.macro_sel:02d} updated — press W to write to keyboard")
+
+    def action_cancel_edit(self) -> None:
+        if not self.macro_edit: return
+        self._exit_macro_editor()
+
+    def _exit_macro_editor(self) -> None:
+        self.macro_edit = False
+        self.query_one("#macro-editor-wrap").display   = False
+        self.query_one("#macro-detail-scroll").display = True
+        self.query_one("#macro-list", ListView).focus()
+        self._update_macro_detail()
+
+    def action_clear_macro(self) -> None:
+        if self._active_tab() == "tab-keymap":
+            self._clear_current_key(); return
+        if self._active_tab() != "tab-macros": return
+        if self.macro_edit: return
+        self.macros[self.macro_sel] = []
+        self.macro_dirty = True
+        self._update_macro_detail()
+        self._update_macro_list_item(self.macro_sel)
+        self._update_macro_sidebar_footer()
+        self.notify(f"M{self.macro_sel:02d} cleared — press W to write to keyboard")
+
+    def action_write_macros(self) -> None:
+        if self._active_tab() != "tab-macros": return
+        if self.macro_edit: return
+        buf = macros_to_buf(self.macros)
+        if len(buf) > self.macro_buf_size:
+            self.notify(f"Buffer overflow: {len(buf)} > {self.macro_buf_size}", severity="error")
+            return
+        self.notify(
+            f"Unlocking — hold {VIAL_UNLOCK_KEYS} for 5 s…",
+            timeout=8,
+        )
+        self._write_macros_worker(buf)
+
+    @work(thread=True)
+    def _write_macros_worker(self, buf: list) -> None:
+        try:
+            dev = via_open()
+            via_cmd(dev, [VIAL_PREFIX, VIAL_UNLOCK_START])
+            # Poll up to 8 s for the keyboard to confirm unlock
+            deadline = _time.monotonic() + 8.0
+            while _time.monotonic() < deadline:
+                _time.sleep(0.2)
+                r = via_cmd(dev, [VIAL_PREFIX, VIAL_UNLOCK_POLL])
+                if r[2] == 1:
+                    break
+            macro_write(dev, buf, self.macro_buf_size)
+            via_cmd(dev, [VIAL_PREFIX, VIAL_LOCK])
+            dev.close()
+            self.call_from_thread(self._on_write_done, None)
+        except Exception as e:
+            self.call_from_thread(self._on_write_done, str(e))
+
+    def _on_write_done(self, err) -> None:
+        if err is None:
+            self.macro_dirty = False
+            self._update_macro_detail()
+            self.notify("Macros written to keyboard!")
+        else:
+            self.notify(err, severity="error")
+
+    # ── Keymap tab helpers ────────────────────────────────────────────────────
+    def _rebuild_kmap_grid(self) -> None:
+        table = self.query_one("#kmap-grid", DataTable)
+        table.clear(columns=True)
+        for c in range(KB_COLS):
+            table.add_column(f"C{c}", key=f"c{c}", width=12)
+        for r in range(KB_ROWS):
+            cells = [kc16_cell(self.kmap.get((self.kmap_layer, r, c), 0x0001))
+                     for c in range(KB_COLS)]
+            table.add_row(*cells, key=f"r{r}", label=f"R{r}")
+        self.query_one("#kmap-header", Label).update(
+            f"  Layer {self.kmap_layer}   ↵ edit · [ ] switch layer"
+        )
+
+    def _rebuild_layer_list(self) -> None:
+        lv = self.query_one("#kmap-layer-list", ListView)
+        lv.clear()
+        for la in range(self.layers):
+            marker = "▶" if la == self.kmap_layer else " "
+            lv.append(ListItem(Label(f"  {marker} Layer {la}")))
+
+    def _rebuild_enc_list(self) -> None:
+        lv = self.query_one("#kmap-enc-list", ListView)
+        lv.clear()
+        cw_label  = kc16_name(self.enc.get((self.kmap_layer, 1), 0))
+        ccw_label = kc16_name(self.enc.get((self.kmap_layer, 0), 0))
+        lv.append(ListItem(Label(f"  CW   {cw_label}")))
+        lv.append(ListItem(Label(f"  CCW  {ccw_label}")))
+
+    @on(ListView.Highlighted, "#kmap-layer-list")
+    def _layer_highlighted(self, ev: ListView.Highlighted) -> None:
+        lv = self.query_one("#kmap-layer-list", ListView)
+        idx = lv.index
+        if idx is not None and idx != self.kmap_layer:
+            self.kmap_layer = idx
+            self._rebuild_kmap_grid()
+            self._rebuild_enc_list()
+            self._rebuild_layer_list()
+
+    def action_prev_layer(self) -> None:
+        if not self.kmap_loaded: return
+        self.kmap_layer = (self.kmap_layer - 1) % self.layers
+        self._rebuild_kmap_grid()
+        self._rebuild_enc_list()
+        self._rebuild_layer_list()
+
+    def action_next_layer(self) -> None:
+        if not self.kmap_loaded: return
+        self.kmap_layer = (self.kmap_layer + 1) % self.layers
+        self._rebuild_kmap_grid()
+        self._rebuild_enc_list()
+        self._rebuild_layer_list()
+
+    def _clear_current_key(self) -> None:
+        if not self.kmap_loaded: return
+        table = self.query_one("#kmap-grid", DataTable)
+        coord = table.cursor_coordinate
+        row, col = coord.row, coord.column
+        kc = 0x0001  # KC_TRNS
+        self.kmap[(self.kmap_layer, row, col)] = kc
+        try:
+            dev = via_open()
+            keymap_set_key(dev, self.kmap_layer, row, col, kc)
+            dev.close()
+            table.update_cell(f"r{row}", f"c{col}", kc16_cell(kc))
+            self.notify(f"[{row},{col}] → KC_TRNS")
+        except Exception as e:
+            self.notify(str(e), severity="error")
+
+    def action_edit_key(self) -> None:
+        if self._active_tab() != "tab-keymap": return
+        if not self.kmap_loaded: return
+        # Figure out what's focused: grid or encoder list
+        focused = self.focused
+        if focused and focused.id in ("enc-cw", "enc-ccw"):
+            self._edit_encoder(focused.id == "enc-cw")
+        else:
+            self._edit_grid_key()
+
+    def _edit_grid_key(self) -> None:
+        table = self.query_one("#kmap-grid", DataTable)
+        coord = table.cursor_coordinate
+        row, col = coord.row, coord.column
+        kc = self.kmap.get((self.kmap_layer, row, col), 0x0001)
+        title = f"Layer {self.kmap_layer}  row={row}  col={col}"
+
+        def on_result(new_name):
+            if new_name is None: return
+            try:
+                new_kc = parse_kc16(new_name)
+            except ValueError as e:
+                self.notify(str(e), severity="error"); return
+            self.kmap[(self.kmap_layer, row, col)] = new_kc
+            try:
+                dev = via_open()
+                keymap_set_key(dev, self.kmap_layer, row, col, new_kc)
+                dev.close()
+                table.update_cell(f"r{row}", f"c{col}", kc16_cell(new_kc))
+                self.notify(f"[{row},{col}] = {kc16_name(new_kc)}")
+            except Exception as e:
+                self.notify(str(e), severity="error")
+
+        self.push_screen(KeyEditScreen(title, kc16_name(kc)), on_result)
+
+    def _edit_encoder(self, clockwise: bool) -> None:
+        cw_int = 1 if clockwise else 0
+        kc = self.enc.get((self.kmap_layer, cw_int), 0x0000)
+        direction = "CW" if clockwise else "CCW"
+        title = f"Encoder  Layer {self.kmap_layer}  {direction}"
+
+        def on_result(new_name):
+            if new_name is None: return
+            try:
+                new_kc = parse_kc16(new_name)
+            except ValueError as e:
+                self.notify(str(e), severity="error"); return
+            self.enc[(self.kmap_layer, cw_int)] = new_kc
+            try:
+                dev = via_open()
+                encoder_set(dev, self.kmap_layer, cw_int, new_kc)
+                dev.close()
+                self._rebuild_enc_list()
+                self.notify(f"Encoder {direction} = {kc16_name(new_kc)}")
+            except Exception as e:
+                self.notify(str(e), severity="error")
+
+        self.push_screen(KeyEditScreen(title, kc16_name(kc)), on_result)
+
+    @on(DataTable.CellSelected, "#kmap-grid")
+    def _grid_cell_selected(self, _ev) -> None:
+        self._edit_grid_key()
+
+    @on(ListView.Selected, "#kmap-enc-list")
+    def _enc_selected(self, ev: ListView.Selected) -> None:
+        if ev.item:
+            lv = self.query_one("#kmap-enc-list", ListView)
+            self._edit_encoder(lv.index == 0)  # 0 = CW, 1 = CCW
+
+    # ── Global ────────────────────────────────────────────────────────────────
+    def action_reload(self) -> None:
+        if self.macro_edit: return
+        self.kmap_loaded = False
+        self._load_macros()
+        if self._active_tab() == "tab-keymap":
+            self._load_keymap()
+
+    def _active_tab(self) -> str:
+        try:
+            return self.query_one(TabbedContent).active
+        except Exception:
+            return ""
+
+
+if __name__ == "__main__":
+    MacroApp().run()
