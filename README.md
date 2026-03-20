@@ -13,41 +13,13 @@ No VIA app, browser, or JSON file required.
 
 **Macros tab** — browse, edit, clear, and write macros:
 
-```
-kb-macro  DOIO KB16-01                               [ MACROS ]
-Macros       │ M00
-─────────────│──────────────────────────────────────────────────
- M00  git pu │  tap:   KC_G
- M01  hello  │  tap:   KC_I
- M02  (empty)│  tap:   KC_T
- M03  (empty)│  tap:   KC_SPC
- M04  (empty)│  down:  KC_LSFT
- M05  (empty)│  text:  push origin
- M06  (empty)│  up:    KC_LSFT
- M07  (empty)│  tap:   KC_ENTER
-             │
-─────────────────────────────────────────────────────────────────
- M00 updated — press F5 to write
-F1Help F2Edit F3Clear F5Write F6Keymap F9Reload F10Quit
-```
+<img width="475" height="965" alt="image" src="https://github.com/user-attachments/assets/c23ec5fd-1580-4c73-a870-e792a61fcf79" />
+
 
 **Keymap tab** — view and edit key assignments per layer with encoder CW/CCW:
 
-```
-kb-macro  DOIO KB16-01                               [ KEYMAP ]
-Layer 0
-+------------------------------------------------+
-| [KC_MPLY] [KC_MPRV] [KC_MNXT] [KC_MUTE] (E1) | E1 o KC_VOLU
-|                                          (E2) | E2 o KC_VOLD
-| [ MO(1) ] [ KC_F13] [ KC_F14] [ KC_F15] (E3) | E3 o KC_PGUP
-|                                               |
-| [ KC_F16] [ KC_F17] [ KC_F18] [ KC_F19]       |
-|                                               |
-| [ KC_F20] [ KC_F21] [ KC_F22] [ KC_F23]       |
-+------------------------------------------------+
- E1 CCW: KC_VOLD  E1 CW: KC_VOLU
-F1Help F2Edit F3Clear F5Prev F6Macros F7Next vView F9Reload F10Quit
-```
+<img width="876" height="421" alt="image" src="https://github.com/user-attachments/assets/b445c55c-e25f-4be5-9cf4-50498ad9e019" />
+
 
 ---
 
