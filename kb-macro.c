@@ -232,7 +232,7 @@ typedef struct { Action actions[MAX_ACTIONS]; int count; } Macro;
 
 typedef struct {
     Macro macros[MAX_MACROS];
-    int   count, buf_size, dirty;
+    int   count, buf_size, dirty, cached_used_bytes;
 } MacroState;
 
 typedef struct {
@@ -437,11 +437,19 @@ static int encode_macro(Macro *m, uint8_t *out, int outsz) {
 static int macros_to_buf(MacroState *ms, uint8_t *out, int outsz) {
     int pos=0;
     for(int i=0;i<ms->count;i++){
-        uint8_t tmp[4096]; int n=encode_macro(&ms->macros[i],tmp,sizeof tmp);
-        if(n<0||pos+n+1>outsz) return -1;
-        memcpy(out+pos,tmp,n); pos+=n; out[pos++]=0;
+        int avail=outsz-pos-1;
+        if(avail<0) return -1;
+        int n=encode_macro(&ms->macros[i],out+pos,avail);
+        if(n<0) return -1;
+        pos+=n; out[pos++]=0;
     }
     return pos;
+}
+
+static void macro_update_cache(MacroState *ms) {
+    uint8_t tmp[MAX_BUF];
+    int n=macros_to_buf(ms,tmp,sizeof tmp);
+    ms->cached_used_bytes=(n<0)?0:n;
 }
 
 /* ── Macro text format ────────────────────────────────────────────────── */
@@ -501,13 +509,13 @@ static int macro_from_text(const char *text, Macro *m, char *err, int errsz) {
 /* ── Macro summary (one-line) ─────────────────────────────────────────── */
 static void macro_summary(Macro *m, char *out, int outsz) {
     if(m->count==0){snprintf(out,outsz,"(empty)");return;}
-    char buf[512]="";
-    char held[MAX_ACTIONS][MAX_KEY_LEN]; int held_n=0;
+    char buf[512]; int bpos=0; buf[0]='\0';
+    char held[16][MAX_KEY_LEN]; int held_n=0;
     int first=1;
     for(int i=0;i<m->count;i++){
         Action *a=&m->actions[i];
-        char part[128]="";
-        if(a->type==ACT_DOWN&&held_n<MAX_ACTIONS){
+        char part[128]; int ppos=0; part[0]='\0';
+        if(a->type==ACT_DOWN&&held_n<16){
             char kn[MAX_KEY_LEN]; snprintf(kn,MAX_KEY_LEN,"%s",a->key);
             char *kp=kn; if(strncmp(kp,"KC_",3)==0)kp+=3;
             snprintf(held[held_n++],MAX_KEY_LEN,"%s",kp);
@@ -521,18 +529,18 @@ static void macro_summary(Macro *m, char *out, int outsz) {
         } else if(a->type==ACT_TAP){
             char kn[MAX_KEY_LEN]; snprintf(kn,MAX_KEY_LEN,"%s",a->key);
             char *kp=kn; if(strncmp(kp,"KC_",3)==0)kp+=3;
-            for(int h=0;h<held_n;h++){
-                if(strlen(part)+strlen(held[h])+2<128){strcat(part,held[h]);strcat(part,"+");}
-            }
-            if(strlen(part)+strlen(kp)<128)strcat(part,kp);
+            for(int h=0;h<held_n;h++)
+                ppos+=snprintf(part+ppos,sizeof(part)-ppos,"%s+",held[h]);
+            ppos+=snprintf(part+ppos,sizeof(part)-ppos,"%s",kp);
         } else if(a->type==ACT_TEXT){
-            snprintf(part,128,"\"%s\"",a->text);
+            ppos+=snprintf(part+ppos,sizeof(part)-ppos,"\"%s\"",a->text);
         } else if(a->type==ACT_DELAY){
-            snprintf(part,128,"[%dms]",a->ms);
+            ppos+=snprintf(part+ppos,sizeof(part)-ppos,"[%dms]",a->ms);
         }
+        (void)ppos;
         if(part[0]){
-            if(!first&&strlen(buf)+4<512)strcat(buf," > ");
-            if(strlen(buf)+strlen(part)<512)strcat(buf,part);
+            if(!first) bpos+=snprintf(buf+bpos,sizeof(buf)-bpos," > ");
+            bpos+=snprintf(buf+bpos,sizeof(buf)-bpos,"%s",part);
             first=0;
         }
     }
@@ -547,7 +555,7 @@ static void macro_summary(Macro *m, char *out, int outsz) {
 static void fill_line(int row, int col, int w, int pair, int attr) {
     if(pair) attron(COLOR_PAIR(pair)|attr);
     else if(attr) attron(attr);
-    for(int i=0;i<w;i++) mvaddch(row,col+i,' ');
+    mvhline(row,col,' ',w);
     if(pair) attroff(COLOR_PAIR(pair)|attr);
     else if(attr) attroff(attr);
 }
@@ -635,8 +643,7 @@ static void draw_macro_pane(MacroState *ms, UIState *ui) {
     }
 
     /* bytes used footer */
-    uint8_t tmpbuf[MAX_BUF]; int used=macros_to_buf(ms,tmpbuf,sizeof tmpbuf);
-    if(used<0)used=0;
+    int used=ms->cached_used_bytes;
     attron(A_DIM);
     fill_line(bot-1,0,sep,0,A_DIM);
     mvprintw(bot-1,1,"%d / %d bytes",used,ms->buf_size);
@@ -1072,7 +1079,7 @@ static void do_write_macros(MacroState *ms, UIState *ui) {
     if(!dev){snprintf(ui->status,sizeof ui->status,"%s",errbuf);ui->status_err=1;return;}
 
     snprintf(ui->status,sizeof ui->status,
-        "Hold top-left + 4th-top keys for 5 s to unlock...");
+        "Hold top-left + 4th-top keys for ~10 s to unlock...");
     ui->status_err=0; draw_status(ui); refresh();
 
     uint8_t cmd[4],resp[32];
@@ -1080,11 +1087,13 @@ static void do_write_macros(MacroState *ms, UIState *ui) {
     via_cmd(dev,cmd,2,resp,32);
     struct timespec ts={0,200000000};
     int unlocked=0;
-    for(int i=0;i<40;i++){
+    /* This keyboard returns a countdown in resp[2] (50→0 at ~200 ms/tick).
+     * Unlock is complete when resp[2] reaches 0. */
+    for(int i=0;i<80;i++){
         nanosleep(&ts,NULL);
         cmd[0]=VIAL_PREFIX; cmd[1]=VIAL_UNLOCK_POLL;
         via_cmd(dev,cmd,2,resp,32);
-        if(resp[2]==1){unlocked=1;break;}
+        if(resp[2]==0){unlocked=1;break;}
     }
     if(!unlocked){
         hid_close(dev);
@@ -1120,6 +1129,7 @@ static int load_macros(MacroState *ms, UIState *ui) {
     uint8_t *slices[MAX_MACROS]; int lens[MAX_MACROS];
     buf_split(raw,bsz,ms->count,slices,lens);
     for(int i=0;i<ms->count;i++) decode_macro(slices[i],lens[i],&ms->macros[i]);
+    macro_update_cache(ms);
     snprintf(ui->status,sizeof ui->status,"Loaded %d macros (%d layers)",cnt,layers);
     ui->status_err=0;
     return layers;
@@ -1141,6 +1151,19 @@ static int load_keymap(KeymapState *ks, UIState *ui) {
     hid_close(dev); ks->loaded=1;
     snprintf(ui->status,sizeof ui->status,"Keymap loaded");
     ui->status_err=0; return 0;
+}
+
+/* ── Persistent keymap HID handle ─────────────────────────────────────── */
+static hid_device *kmap_dev = NULL;
+
+static hid_device *kmap_dev_get(char *err, int errsz) {
+    if(kmap_dev) return kmap_dev;
+    kmap_dev=via_open(err,errsz);
+    return kmap_dev;
+}
+
+static void kmap_dev_close(void) {
+    if(kmap_dev){hid_close(kmap_dev);kmap_dev=NULL;}
 }
 
 /* ── Global state (too large for stack) ───────────────────────────────── */
@@ -1190,12 +1213,16 @@ int main(void) {
         if(ch==KEY_F(10)||ch=='q'){running=0;continue;}
         if(ch==KEY_F(1)){draw_help(ui.tab);continue;}
         if(ch==KEY_F(9)||ch=='r'){
-            load_macros(&ms,&ui);
+            kmap_dev_close();
+            int rl=load_macros(&ms,&ui);
+            if(rl>0) ks.layers=rl;
             if(ui.tab==TAB_KEYMAP){ks.loaded=0;load_keymap(&ks,&ui);}
             continue;
         }
         if(ch==KEY_F(6)||ch=='\t'){
+            Tab prev=ui.tab;
             ui.tab=(ui.tab==TAB_MACROS)?TAB_KEYMAP:TAB_MACROS;
+            if(prev==TAB_KEYMAP) kmap_dev_close();
             if(ui.tab==TAB_KEYMAP&&!ks.loaded) load_keymap(&ks,&ui);
             continue;
         }
@@ -1206,7 +1233,7 @@ int main(void) {
             else if(ch==KEY_F(2)||ch=='e'){
                 char err[256];
                 if(edit_in_editor(&ms.macros[ui.macro_sel],err,sizeof err)==0){
-                    ms.dirty=1;
+                    ms.dirty=1; macro_update_cache(&ms);
                     snprintf(ui.status,sizeof ui.status,
                         "M%02d updated — press F5 to write",ui.macro_sel);
                 } else {
@@ -1215,7 +1242,7 @@ int main(void) {
                 }
             }
             else if(ch==KEY_F(3)||ch=='d'){
-                ms.macros[ui.macro_sel].count=0; ms.dirty=1;
+                ms.macros[ui.macro_sel].count=0; ms.dirty=1; macro_update_cache(&ms);
                 snprintf(ui.status,sizeof ui.status,
                     "M%02d cleared — press F5 to write",ui.macro_sel);
             }
@@ -1260,11 +1287,11 @@ int main(void) {
                         ui.status_err=1;
                     } else {
                         ks.keys[ui.layer][ui.kmap_row][ui.kmap_col]=(uint16_t)kc;
-                        char err[256]; hid_device *dev=via_open(err,sizeof err);
+                        char err[256]; hid_device *dev=kmap_dev_get(err,sizeof err);
                         if(!dev){snprintf(ui.status,sizeof ui.status,"%s",err);ui.status_err=1;}
                         else {
-                            keymap_set_key(dev,ui.layer,ui.kmap_row,ui.kmap_col,(uint16_t)kc,err,sizeof err);
-                            hid_close(dev);
+                            if(keymap_set_key(dev,ui.layer,ui.kmap_row,ui.kmap_col,(uint16_t)kc,err,sizeof err)<0)
+                                kmap_dev_close();
                             char kn[32]; kc16_name((uint16_t)kc,kn,sizeof kn);
                             snprintf(ui.status,sizeof ui.status,"[L%d R%d C%d] = %s",
                                 ui.layer,ui.kmap_row,ui.kmap_col,kn);
@@ -1275,10 +1302,10 @@ int main(void) {
             else if(ch==KEY_F(3)||ch=='d'){
                 uint16_t kc=0x0001;
                 ks.keys[ui.layer][ui.kmap_row][ui.kmap_col]=kc;
-                char err[256]; hid_device *dev=via_open(err,sizeof err);
+                char err[256]; hid_device *dev=kmap_dev_get(err,sizeof err);
                 if(dev){
-                    keymap_set_key(dev,ui.layer,ui.kmap_row,ui.kmap_col,kc,err,sizeof err);
-                    hid_close(dev);
+                    if(keymap_set_key(dev,ui.layer,ui.kmap_row,ui.kmap_col,kc,err,sizeof err)<0)
+                        kmap_dev_close();
                     snprintf(ui.status,sizeof ui.status,"[L%d R%d C%d] > KC_TRNS",
                         ui.layer,ui.kmap_row,ui.kmap_col);
                 } else {snprintf(ui.status,sizeof ui.status,"%s",err);ui.status_err=1;}
@@ -1311,11 +1338,11 @@ int main(void) {
                             ui.status_err=1;
                         } else {
                             ks.enc[ui.layer][ei][cw]=(uint16_t)kc;
-                            char err[256]; hid_device *dev=via_open(err,sizeof err);
+                            char err[256]; hid_device *dev=kmap_dev_get(err,sizeof err);
                             if(!dev){snprintf(ui.status,sizeof ui.status,"%s",err);ui.status_err=1;}
                             else {
-                                encoder_set(dev,ui.layer,ei,cw,(uint16_t)kc,err,sizeof err);
-                                hid_close(dev);
+                                if(encoder_set(dev,ui.layer,ei,cw,(uint16_t)kc,err,sizeof err)<0)
+                                    kmap_dev_close();
                                 char kn[32]; kc16_name((uint16_t)kc,kn,sizeof kn);
                                 snprintf(ui.status,sizeof ui.status,"E%d %s L%d = %s",
                                     ei+1,cw?"CW":"CCW",ui.layer,kn);
@@ -1328,6 +1355,7 @@ int main(void) {
         }
     }
 
+    kmap_dev_close();
     endwin();
     hid_exit();
     return 0;
